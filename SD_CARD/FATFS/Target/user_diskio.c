@@ -35,7 +35,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include <string.h>
 #include "ff_gen_drv.h"
-
+#include "main.h"
 /* Private typedef -----------------------------------------------------------*/
 /* Private define ------------------------------------------------------------*/
 
@@ -81,7 +81,7 @@ DSTATUS USER_initialize (
 )
 {
   /* USER CODE BEGIN INIT */
-    Stat = STA_NOINIT;
+    Stat = (sd_init() == 0) ? 0 : STA_NOINIT;
     return Stat;
   /* USER CODE END INIT */
 }
@@ -96,7 +96,6 @@ DSTATUS USER_status (
 )
 {
   /* USER CODE BEGIN STATUS */
-    Stat = STA_NOINIT;
     return Stat;
   /* USER CODE END STATUS */
 }
@@ -117,6 +116,9 @@ DRESULT USER_read (
 )
 {
   /* USER CODE BEGIN READ */
+    for (UINT i = 0; i < count; i++) {
+        if (sd_read_sector(sector + i, buff + 512 * i) != 0) return RES_ERROR;
+    }
     return RES_OK;
   /* USER CODE END READ */
 }
@@ -139,6 +141,9 @@ DRESULT USER_write (
 {
   /* USER CODE BEGIN WRITE */
   /* USER CODE HERE */
+    for (UINT i = 0; i < count; i++) {
+        if (sd_write_sector(sector + i, buff + 512 * i) != 0) return RES_ERROR;
+    }
     return RES_OK;
   /* USER CODE END WRITE */
 }
@@ -160,6 +165,14 @@ DRESULT USER_ioctl (
 {
   /* USER CODE BEGIN IOCTL */
     DRESULT res = RES_ERROR;
+    switch (cmd) {
+    case CTRL_SYNC:        // 「資料都寫完了嗎？」我們每次都寫完才回來，所以直接說 OK
+        res = RES_OK; break;
+    case GET_SECTOR_SIZE:  // 「每頁幾 bytes？」
+        *(WORD*)buff = 512; res = RES_OK; break;
+    case GET_BLOCK_SIZE:   // 「一次擦除幾頁？」SD 卡自己會處理，回答 1
+        *(DWORD*)buff = 1; res = RES_OK; break;
+    }
     return res;
   /* USER CODE END IOCTL */
 }

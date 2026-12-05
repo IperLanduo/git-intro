@@ -47,8 +47,9 @@
 SPI_HandleTypeDef hspi2;
 
 /* USER CODE BEGIN PV */
-uint8_t dbg_rt = 0xFF, dbg_token = 0xFF;
-uint8_t sector[512];
+int fr_mount = -1;
+uint32_t log_count = 0;
+int st_fr = -1;   // 記住自檢時 f_mount 回傳的數字
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -71,6 +72,7 @@ static uint8_t spi_xchg(uint8_t tx)
     HAL_SPI_TransmitReceive(&hspi2, &tx, &rx, 1, 100);
     return rx;
 }
+
 static uint8_t sd_send_cmd(uint8_t cmd, uint32_t arg, uint8_t crc)
 {
 	spi_xchg(0x40|cmd); //指令編號
@@ -87,9 +89,68 @@ static uint8_t sd_send_cmd(uint8_t cmd, uint32_t arg, uint8_t crc)
 	return 0xFF; //10次都沒回答，回傳0xFF表示失敗
 }
 
+//送字串到電腦
+static void usb_print(const char *s)
+{
+  HAL_Delay(5);
+  CDC_Transmit_FS((uint8_t *)s, strlen(s));
+}
+
+// 0 = 全過
+// 0 = 全過
+int sd_selftest(void)
+{
+  FRESULT fr;
+  char msg[64];
+
+  /* 第 1 關：掛載（裡面會呼叫你的 sd_init） */
+  fr = f_mount(&USERFatFS, USERPath, 1);
+  st_fr = fr;
+  sprintf(msg, "[1] mount: %d\r\n", fr);
+  usb_print(msg);
+  if (fr != FR_OK) return 1;
+
+  /* 第 2 關：建立 SELFTEST.TXT，寫入已知內容 */
+  const char *pattern = "SELFTEST123\r\n";
+  UINT bw = 0;
+  fr = f_open(&USERFile, "SELFTEST.TXT", FA_CREATE_ALWAYS | FA_WRITE);
+  if (fr == FR_OK) {
+    fr = f_write(&USERFile, pattern, strlen(pattern), &bw);
+    FRESULT fc = f_close(&USERFile);
+    if (fr == FR_OK) fr = fc;
+  }
+  sprintf(msg, "[2] write: fr=%d bw=%u\r\n", fr, bw);
+  usb_print(msg);
+  if (fr != FR_OK || bw != strlen(pattern)) return 2;
+
+
+  /* 第 3 關：重新開檔，把內容讀回來 */
+  char rbuf[32];
+  UINT br = 0;
+  memset(rbuf, 0, sizeof(rbuf));
+  fr = f_open(&USERFile, "SELFTEST.TXT", FA_READ);
+  if (fr == FR_OK) {
+    fr = f_read(&USERFile, rbuf, sizeof(rbuf) - 1, &br);
+    f_close(&USERFile);
+  }
+  sprintf(msg, "[3] read: fr=%d br=%u\r\n", fr, br);
+  usb_print(msg);
+  if (fr != FR_OK || br != strlen(pattern)) return 3;
+
+  /* 第 4 關：逐字比對 */
+  int same = (memcmp(rbuf, pattern, strlen(pattern)) == 0);
+  sprintf(msg, "[4] compare: %s\r\n", same ? "OK" : "MISMATCH");
+  usb_print(msg);
+  if (!same) return 4;
+
+
+  return 0;   /* 全部通過 */
+}
+
+
 
 // 叫醒並初始化 SD 卡。成功回傳 0；失敗回傳 1~4，代表卡在第幾步
-static int sd_init(void)
+int sd_init(void)
 {
     uint8_t r, buf[4];
 
@@ -129,7 +190,7 @@ static int sd_init(void)
 }
 
 // 讀第 n 頁，放進 dst 指向的 512 格陣列。成功回傳 0，失敗回傳 1
-static int sd_read_sector(uint32_t n, uint8_t *dst)
+int sd_read_sector(uint32_t n, uint8_t *dst)
 {
     uint8_t token = 0xFF;
     SD_CS_LOW();
@@ -148,7 +209,7 @@ static int sd_read_sector(uint32_t n, uint8_t *dst)
 }
 
 // 把 src 指向的 512 個位元組寫到第 n 頁。成功回傳 0，失敗回傳 1
-static int sd_write_sector(uint32_t n, const uint8_t *src)
+int sd_write_sector(uint32_t n, const uint8_t *src)
 {
     int ok = 0;
     SD_CS_LOW();
@@ -218,14 +279,55 @@ int main(void)
   MX_FATFS_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
-  int init_result = sd_init();
 
-  memset(sector, 0, 512);
-  strcpy((char*)sector, "Hello SD card from STM32!");
-  int write_result = sd_write_sector(20000, sector);
+  HAL_Delay(8000);
+  int err = sd_selftest();
+  char res[40];
+  if (err == 0) {
+    usb_print("SELFTEST PASS\r\n");
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_6, GPIO_PIN_RESET);
+  } else {
+    sprintf(res, "SELFTEST FAIL at %d\r\n", err);
+    usb_print(res);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);
+  }
 
-  memset(sector, 0, 512);
-  int read_result = sd_read_sector(20000, sector);   // 讀第 0 頁（答案已知，方便驗證）
+  fr_mount = (err == 0) ? FR_OK : -1;
+  if(err==0){
+	  char csvbuf[256];
+	  UINT cbr = 0; //實際讀到幾個 byte
+	  memset(csvbuf, 0, sizeof(csvbuf));
+	  FRESULT cfr = f_open(&USERFile, "DATA.CSV", FA_READ);
+	      if (cfr == FR_OK) {
+	        cfr = f_read(&USERFile, csvbuf, sizeof(csvbuf) - 1, &cbr);
+	        f_close(&USERFile);
+	      }
+	      sprintf(res, "CSV fr=%d br=%u\r\n", cfr, cbr);
+
+	      usb_print(res);
+	      usb_print(csvbuf);
+
+
+	      float t_ms[10], alt[10], temp[10];
+	      int rows = 0;
+	      char *line = strtok(csvbuf, "\r\n");
+	      line = strtok(NULL, "\r\n");
+	      while (line != NULL && rows < 10) {
+	        char *p = line, *end;
+	        t_ms[rows] = strtol(p, &end, 10);  p = end + 1;
+	        alt[rows]  = strtof(p, &end);      p = end + 1;
+	        temp[rows] = strtof(p, &end);
+	        rows++;
+	        line = strtok(NULL, "\r\n");
+	      }
+	      char pbuf[64];
+	      for (int i = 0; i < rows; i++) {
+	        sprintf(pbuf, "row%d: t=%.0f alt=%.1f temp=%.1f\r\n", i, t_ms[i], alt[i], temp[i]);
+	        usb_print(pbuf);
+	      }
+
+	      HAL_Delay(3000);
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -235,26 +337,29 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    HAL_Delay(2000);
-    char line[64];
+	    HAL_Delay(1000);
 
-    // 先印出 rt 和 token
-    int m = snprintf(line, sizeof(line), "init=%d write=%d read=%d\r\n", init_result, write_result, read_result);
-    CDC_Transmit_FS((uint8_t*)line, m);
-    HAL_Delay(5);
+	    char line[64];
+	    int n = snprintf(line, sizeof(line), "%lu,%lu\r\n", log_count, HAL_GetTick());
 
-    // 再印 hex dump
-    for (int row = 0; row < 32; row++) {
-        int n = snprintf(line, sizeof(line), "%03X: ", row * 16);
-        for (int col = 0; col < 16; col++) {
-            n += snprintf(line + n, sizeof(line) - n, "%02X ", sector[row * 16 + col]);
-        }
-        n += snprintf(line + n, sizeof(line) - n, "\r\n");
-        CDC_Transmit_FS((uint8_t*)line, n);
-        HAL_Delay(5);
-    }
-  }
-  /* USER CODE END 3 */
+	    int fr = -1;
+	    UINT bw = 0;
+	    uint32_t size = 0;
+	    if (fr_mount == FR_OK) {
+	      fr = f_open(&USERFile, "LOG.TXT", FA_OPEN_APPEND | FA_WRITE);
+	      if (fr == FR_OK) {
+	        fr = f_write(&USERFile, line, n, &bw);
+	        size = f_size(&USERFile);
+	        f_close(&USERFile);
+	      }
+	    }
+	    log_count++;
+
+	    char msg[128];
+	    snprintf(msg, sizeof(msg), "ST=%d mount=%d | fr=%d bw=%u size=%lu | %s", err, st_fr, fr, bw, size, line);
+	    CDC_Transmit_FS((uint8_t*)msg, strlen(msg));
+	  }
+	    /* USER CODE END 3 */
 }
 
 /**

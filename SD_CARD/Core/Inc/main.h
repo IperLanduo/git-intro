@@ -53,7 +53,9 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-
+int sd_init(void);
+int sd_read_sector(uint32_t n, uint8_t *dst);
+int sd_write_sector(uint32_t n, const uint8_t *src);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
